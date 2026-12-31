@@ -1,4 +1,4 @@
-"""In-memory vault runtime backed by SQLite audit ledger and disk-stored .evlt files only."""
+"""In-memory vault runtime backed by hash-chained SQLite audit ledger and disk .evlt files only."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,13 +17,16 @@ from crypto_engine.m1_block_cipher import (
     des_cbc_encrypt,
 )
 from crypto_engine.m2_aes_asymmetric import aes256_cbc_encrypt, simulate_dh_handshake
-from crypto_engine.m3_hash_mac_sig import elgamal_generate_keypair, elgamal_verify
+from crypto_engine.m3_hash_mac_sig import elgamal_generate_keypair, elgamal_sign, elgamal_verify
 from crypto_engine.m4_pki_kerberos import KerberosKDC, LocalPKI
 from crypto_engine.m5_envelope import (
     pack_evlt_container,
     simulate_disk_tamper,
     unpack_evlt_container,
 )
+from crypto_engine.m6_inspector import diff_evlt_ciphertext
+
+GENESIS_HASH = "0" * 64
 
 DEAL_ROOMS = [
     {"id": "ROOM-04", "name": "SERIES-A", "title": "Series-A Legal Diligence", "custodian": "Dr. Elena Vance", "classification": "Restricted · Counsel Only"},
@@ -35,7 +37,7 @@ DEAL_ROOMS = [
 
 
 class VaultState:
-    """Orchestrates M1–M5 crypto engine, disk .evlt containers, and SQLite audit ledger."""
+    """Orchestrates M1–M6 crypto engine, disk .evlt containers, CRL PKI, and hash-chained audit DB."""
 
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = base_dir
@@ -48,7 +50,6 @@ class VaultState:
         self.alice_eg_priv, self.alice_eg_pub = elgamal_generate_keypair()
         self.bob_eg_priv, self.bob_eg_pub = elgamal_generate_keypair()
 
-        # Issue authentic X.509 v3 identities matching the AVA report UI.
         self.custodian_cert = self.pki.issue_certificate(
             common_name="Dr. Elena Vance",
             organization="ENCLAVE Legal Custody",
@@ -75,6 +76,7 @@ class VaultState:
         )
 
         self.files: dict[str, dict[str, Any]] = {}
+        self.original_ciphertexts: dict[str, str] = {}
         self.des_queue: list[dict[str, Any]] = []
         self.blocked_threats = 0
         self._init_audit_db()
@@ -87,6 +89,12 @@ class VaultState:
 
     def _init_audit_db(self) -> None:
         with self._connect() as conn:
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(audit_events)").fetchall()
+            }
+            if cols and "prev_hash" not in cols:
+                conn.execute("DROP TABLE audit_events")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_events (
@@ -99,11 +107,25 @@ class VaultState:
                     room_id TEXT NOT NULL,
                     target TEXT NOT NULL,
                     detail TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL,
                     proof_hash TEXT NOT NULL,
                     outcome TEXT NOT NULL
                 )
                 """
             )
+
+    @staticmethod
+    def _chain_hash(
+        prev_hash: str,
+        event_id: str,
+        ts: str,
+        event_type: str,
+        target: str,
+        detail: str,
+        outcome: str,
+    ) -> str:
+        body = f"{prev_hash}|{event_id}|{ts}|{event_type}|{target}|{detail}|{outcome}"
+        return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
     def log_event(
         self,
@@ -118,16 +140,46 @@ class VaultState:
     ) -> None:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         eid = f"AUD-{uuid.uuid4().hex[:6].upper()}"
-        proof = hashlib.sha256(f"{eid}|{ts}|{event_type}|{target}|{outcome}".encode()).hexdigest()
         with self._connect() as conn:
+            prev = conn.execute("SELECT proof_hash FROM audit_events ORDER BY seq DESC LIMIT 1").fetchone()
+            prev_hash = str(prev["proof_hash"]) if prev else GENESIS_HASH
+            proof = self._chain_hash(prev_hash, eid, ts, event_type, target, detail, outcome)
             conn.execute(
                 """
                 INSERT INTO audit_events (
-                    event_id, timestamp_utc, event_type, category, actor, room_id, target, detail, proof_hash, outcome
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    event_id, timestamp_utc, event_type, category, actor, room_id, target, detail, prev_hash, proof_hash, outcome
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (eid, ts, event_type, category, actor, room_id, target, detail, proof[:18], outcome),
+                (eid, ts, event_type, category, actor, room_id, target, detail, prev_hash, proof, outcome),
             )
+
+    def verify_audit_chain(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM audit_events ORDER BY seq ASC").fetchall()
+        expected_prev = GENESIS_HASH
+        for row in rows:
+            if row["prev_hash"] != expected_prev:
+                return {"valid": False, "total": len(rows), "broken_at_seq": int(row["seq"]), "reason": "prev_hash mismatch"}
+            recomputed = self._chain_hash(
+                row["prev_hash"],
+                row["event_id"],
+                row["timestamp_utc"],
+                row["event_type"],
+                row["target"],
+                row["detail"],
+                row["outcome"],
+            )
+            if recomputed != row["proof_hash"]:
+                return {"valid": False, "total": len(rows), "broken_at_seq": int(row["seq"]), "reason": "entry_hash mismatch"}
+            expected_prev = recomputed
+        return {"valid": True, "total": len(rows), "broken_at_seq": None, "head_hash": expected_prev, "reason": None}
+
+    def simulate_audit_tamper(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT seq FROM audit_events ORDER BY seq ASC LIMIT 1").fetchone()
+            if row:
+                conn.execute("UPDATE audit_events SET detail = 'TAMPERED BY HOST ROOT' WHERE seq = ?", (row["seq"],))
+        return self.verify_audit_chain()
 
     def list_audit(self, category: str = "ALL") -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -137,9 +189,7 @@ class VaultState:
                     (category,),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT * FROM audit_events ORDER BY seq DESC LIMIT 120"
-                ).fetchall()
+                rows = conn.execute("SELECT * FROM audit_events ORDER BY seq DESC LIMIT 120").fetchall()
         return [dict(r) for r in rows]
 
     def seal_document(
@@ -166,9 +216,9 @@ class VaultState:
             key_exchange=key_exchange,
             prng_mode=prng_mode,
         )
-        # Only the sealed .evlt container touches disk; plaintext stays strictly in memory.
         evlt_path = self.evlt_dir / f"{file_id}.evlt"
         evlt_path.write_text(json.dumps(container, indent=2), encoding="utf-8")
+        self.original_ciphertexts[file_id] = container["esp_payload"]["ciphertext_b64"]
 
         meta = {
             "file_id": file_id,
@@ -199,7 +249,6 @@ class VaultState:
     def get_file_detail(self, file_id: str) -> dict[str, Any]:
         meta = self.files[file_id]
         container = json.loads(Path(meta["evlt_path"]).read_text(encoding="utf-8"))
-        # Compute live ElGamal verification readout for the inspector panel.
         header_bytes = json.dumps(container["header"], sort_keys=True, separators=(",", ":")).encode("utf-8")
         auth_input = (
             header_bytes
@@ -221,6 +270,37 @@ class VaultState:
             },
             "elgamal_check": eg_check,
         }
+
+    def get_raw_evlt_text(self, file_id: str) -> tuple[str, str]:
+        meta = self.files[file_id]
+        return meta["evlt_name"], Path(meta["evlt_path"]).read_text(encoding="utf-8")
+
+    def get_hex_diff(self, file_id: str) -> dict[str, Any]:
+        meta = self.files[file_id]
+        container = json.loads(Path(meta["evlt_path"]).read_text(encoding="utf-8"))
+        cur = container["esp_payload"]["ciphertext_b64"]
+        orig = self.original_ciphertexts.get(file_id, cur)
+        return diff_evlt_ciphertext(orig, cur)
+
+    def restore_file(self, file_id: str) -> dict[str, Any]:
+        meta = self.files[file_id]
+        path = Path(meta["evlt_path"])
+        container = json.loads(path.read_text(encoding="utf-8"))
+        if file_id in self.original_ciphertexts:
+            container["esp_payload"]["ciphertext_b64"] = self.original_ciphertexts[file_id]
+            path.write_text(json.dumps(container, indent=2), encoding="utf-8")
+        meta["tampered"] = False
+        meta["status"] = "Verified"
+        self.log_event(
+            event_type="RESTORED",
+            category="SEAL",
+            actor="Dr. Elena Vance",
+            room_id=meta["room_id"],
+            target=meta["evlt_name"],
+            detail="Restored verified .evlt ciphertext snapshot after tamper simulation.",
+            outcome="Verified",
+        )
+        return self.get_file_detail(file_id)
 
     def tamper_file(self, file_id: str) -> dict[str, Any]:
         meta = self.files[file_id]
@@ -244,10 +324,11 @@ class VaultState:
     def verify_and_unseal(self, file_id: str, ticket_id: str | None = None) -> dict[str, Any]:
         meta = self.files[file_id]
         container = json.loads(Path(meta["evlt_path"]).read_text(encoding="utf-8"))
-        if ticket_id:
-            ticket_check = self.kdc.validate_ticket(ticket_id, meta["room_id"], consume=True)
-        else:
-            ticket_check = {"valid": True, "code": "CUSTODIAN_SESSION"}
+        ticket_check = (
+            self.kdc.validate_ticket(ticket_id, meta["room_id"], consume=True)
+            if ticket_id
+            else {"valid": True, "code": "CUSTODIAN_SESSION"}
+        )
         cert_check = self.pki.verify_certificate(self.custodian_cert["cert_pem"])
         result = unpack_evlt_container(
             container,
@@ -257,7 +338,7 @@ class VaultState:
             cert_check=cert_check,
         )
         if result["verified"]:
-            preview = result["plaintext"][:240].decode("utf-8", errors="replace")
+            preview = result["plaintext"][:280].decode("utf-8", errors="replace")
             self.log_event(
                 event_type="UNSEAL",
                 category="SEAL",
@@ -274,6 +355,7 @@ class VaultState:
                 "gates": result["gates"],
                 "sha256": result["sha256"],
                 "plaintext_preview": preview,
+                "raw_plaintext": result["plaintext"],
             }
         self.blocked_threats += 1
         self.log_event(
@@ -292,7 +374,58 @@ class VaultState:
             "gates": result["gates"],
             "sha256": None,
             "plaintext_preview": None,
+            "raw_plaintext": None,
         }
+
+    def rotate_room_keys(self, room_id: str) -> dict[str, Any]:
+        """Re-seal all non-tampered .evlt files in a room under a fresh DEK and IV."""
+        rotated = 0
+        for fid, meta in list(self.files.items()):
+            if meta["room_id"] != room_id or meta["tampered"]:
+                continue
+            container = json.loads(Path(meta["evlt_path"]).read_text(encoding="utf-8"))
+            res = unpack_evlt_container(
+                container,
+                recipient_rsa_priv_pem=self.custodian_cert["priv_pem"],
+                sender_elgamal_pub=self.alice_eg_pub,
+                ticket_check={"valid": True, "code": "ROTATION"},
+                cert_check=self.pki.verify_certificate(self.custodian_cert["cert_pem"]),
+            )
+            if not res["verified"]:
+                continue
+            fresh = pack_evlt_container(
+                plaintext=res["plaintext"],
+                file_id=fid,
+                room_id=room_id,
+                filename=meta["filename"],
+                mime_type=container["header"].get("mime_type", "application/octet-stream"),
+                recipient_rsa_pub_pem=self.custodian_cert["pub_pem"],
+                sender_elgamal_priv=self.alice_eg_priv,
+                sender_cert_serial=self.custodian_cert["serial_hex"],
+                key_exchange=meta["key_exchange"],
+                prng_mode="CSPRNG",
+            )
+            Path(meta["evlt_path"]).write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+            self.original_ciphertexts[fid] = fresh["esp_payload"]["ciphertext_b64"]
+            rotated += 1
+        self.log_event(
+            event_type="KEY_ROTATION",
+            category="PKI",
+            actor="Dr. Elena Vance",
+            room_id=room_id,
+            target=f"{room_id} ({rotated} envelopes)",
+            detail=f"Rotated fresh AES-256 DEK/IV and re-signed ElGamal trailer across {rotated} file(s).",
+            outcome="Completed",
+        )
+        return {"room_id": room_id, "rotated": rotated}
+
+    def elgamal_lab_sign(self, message: str) -> dict[str, Any]:
+        sig = elgamal_sign(message.encode("utf-8"), self.alice_eg_priv)
+        check = elgamal_verify(message.encode("utf-8"), sig, self.alice_eg_pub)
+        return {"message": message, "signature": sig, "public_key_y": hex(self.alice_eg_pub["y"]), "check": check}
+
+    def elgamal_lab_verify(self, message: str, signature: dict[str, str]) -> dict[str, Any]:
+        return elgamal_verify(message.encode("utf-8"), signature, self.alice_eg_pub)
 
     def run_dh(self, *, room_id: str, ticket_id: str, mitm_active: bool, auth_enabled: bool) -> dict[str, Any]:
         result = simulate_dh_handshake(
@@ -359,6 +492,31 @@ class VaultState:
         )
         return item
 
+    def migrate_all_des(self) -> list[dict[str, Any]]:
+        for item in self.des_queue:
+            if not item["migrated"]:
+                self.migrate_des_item(item["id"])
+        return self.des_queue
+
+    def search_all(self, query: str) -> dict[str, Any]:
+        q = query.strip().lower()
+        if not q:
+            return {"files": [], "tickets": [], "audit": []}
+        files = [
+            {k: v for k, v in f.items() if k != "evlt_path"}
+            for f in self.files.values()
+            if q in f["filename"].lower() or q in f["evlt_name"].lower() or q in f["file_id"].lower() or q in f["room_id"].lower()
+        ]
+        tickets = [
+            t for t in self.kdc.tickets.values()
+            if q in t["ticket_id"].lower() or q in t["guest_name"].lower() or q in t["guest_email"].lower()
+        ]
+        audit = [
+            a for a in self.list_audit("ALL")
+            if q in a["target"].lower() or q in a["event_type"].lower() or q in a["proof_hash"].lower() or q in a["detail"].lower()
+        ][:15]
+        return {"files": files, "tickets": tickets, "audit": audit}
+
     def _seed_demo_vault(self) -> None:
         seeds = [
             ("ROOM-04", "SeriesA_TermSheet_Final.pdf", b"ENCLAVE TERM SHEET: Series A Preferred Equity Round - Pre-money $36M, 1x non-participating."),
@@ -377,7 +535,6 @@ class VaultState:
                 prng_mode="CSPRNG" if idx != 1 else "RSA-PRNG",
             )
 
-        # Seed KDC tickets matching Figure 6.
         self.kdc.issue_ticket(guest_name="Hannah Sterling", guest_email="h.sterling@meridianlaw.com", room_id="ROOM-04", ttl_seconds=13320, max_downloads=5)
         self.kdc.issue_ticket(guest_name="David Park", guest_email="dpark@apexventures.io", room_id="ROOM-04", ttl_seconds=65700, max_downloads=3)
         self.kdc.issue_ticket(guest_name="Claire Moreau", guest_email="cmoreau@lazard-advisory.eu", room_id="ROOM-07", ttl_seconds=11520, max_downloads=4)
@@ -385,7 +542,6 @@ class VaultState:
         rev = self.kdc.issue_ticket(guest_name="Victor Alvarez", guest_email="valvarez@external-counsel.net", room_id="ROOM-04", ttl_seconds=0, max_downloads=4)
         self.kdc.revoke_ticket(rev["ticket_id"])
 
-        # Seed legacy DES migration queue matching Figure 7.
         des_specs = [
             ("des_1", "SeedRound_2021_SAFE_Archive.des", "ROOM-04", 418 * 1024),
             ("des_2", "Legacy_Charter_2019_Scan.des", "ROOM-01", 1290 * 1024),
@@ -394,7 +550,6 @@ class VaultState:
         k = os.urandom(8)
         iv = os.urandom(8)
         for did, fname, room, sz in des_specs:
-            # Structured legacy payload shows measurable entropy & avalanche improvement post-migration.
             sample = (b"LEGACY_DES_RECORD_BLOCK_" * ((sz // 24) + 1))[:sz]
             ct, _, _ = des_cbc_encrypt(sample[:8192], key=k, iv=iv)
             ent = round(min(6.48, max(6.05, compute_shannon_entropy(ct) * 0.78)), 2)
