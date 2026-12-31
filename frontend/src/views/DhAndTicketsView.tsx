@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Plus, RefreshCw } from "lucide-react";
 import { api, formatTtl } from "../api";
+import { DhPacketDiagram } from "../components/DhPacketDiagram";
 import type { DhResult, KerberosTicket } from "../types";
 
 export function DhAndTicketsView({ onMutated }: { onMutated: () => void }) {
@@ -26,12 +27,7 @@ export function DhAndTicketsView({ onMutated }: { onMutated: () => void }) {
   async function runHandshake() {
     const res = await api<DhResult>("/api/dh/simulate", {
       method: "POST",
-      body: JSON.stringify({
-        room_id: roomId,
-        ticket_id: tickets[0]?.ticket_id ?? "KBT-9041",
-        mitm_active: mitm,
-        auth_enabled: auth,
-      }),
+      body: JSON.stringify({ room_id: roomId, ticket_id: tickets[0]?.ticket_id ?? "KBT-9041", mitm_active: mitm, auth_enabled: auth }),
     });
     setDh(res);
     onMutated();
@@ -41,13 +37,7 @@ export function DhAndTicketsView({ onMutated }: { onMutated: () => void }) {
     e.preventDefault();
     await api("/api/tickets", {
       method: "POST",
-      body: JSON.stringify({
-        guest_name: guestName,
-        guest_email: guestEmail,
-        room_id: roomId,
-        ttl_hours: Number(ttlHours),
-        max_downloads: Number(quota),
-      }),
+      body: JSON.stringify({ guest_name: guestName, guest_email: guestEmail, room_id: roomId, ttl_hours: Number(ttlHours), max_downloads: Number(quota) }),
     });
     setGuestName("");
     setGuestEmail("");
@@ -68,9 +58,7 @@ export function DhAndTicketsView({ onMutated }: { onMutated: () => void }) {
         <div className="card-head" style={{ marginBottom: 0, flexWrap: "wrap" }}>
           <div>
             <h2>Interactive Diffie-Hellman Handshake (RFC 3526 · 2048-bit)</h2>
-            <p className="muted" style={{ fontSize: "0.8rem" }}>
-              Toggle active Mallory MITM relay and X.509 + ElGamal authentication.
-            </p>
+            <p className="muted" style={{ fontSize: "0.8rem" }}>Toggle active Mallory MITM relay and X.509 + ElGamal authentication.</p>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button type="button" className={`btn btn-sm ${mitm ? "btn-danger" : ""}`} onClick={() => setMitm((v) => !v)}>
@@ -85,29 +73,10 @@ export function DhAndTicketsView({ onMutated }: { onMutated: () => void }) {
           </div>
         </div>
 
-        <div className="grid-3">
-          <div className="dh-node">
-            <strong>Alice (Custodian)</strong>
-            <span className="muted" style={{ fontSize: "0.78rem" }}>Dr. Elena Vance · X.509 Signed</span>
-            <span className="mono" style={{ fontSize: "0.72rem" }}>Pub g^a mod p: {dh?.alice_pub_hex ?? "—"}</span>
-            <span className="mono" style={{ fontSize: "0.72rem" }}>Session Key: {dh?.alice_session_key ?? "—"}</span>
-          </div>
-          <div className={`dh-node ${dh?.status === "COMPROMISED" || dh?.status === "MITM_BLOCKED" ? "alert" : ""}`}>
-            <strong>Mallory (MITM Relay)</strong>
-            <span className="muted" style={{ fontSize: "0.78rem" }}>{mitm ? "Injecting forged M1/M2" : "Bypassed"}</span>
-            <span className="mono" style={{ fontSize: "0.72rem" }}>M1: {dh?.mallory_m1_hex ?? "None"}</span>
-            <span className="mono" style={{ fontSize: "0.72rem" }}>Verdict: {dh?.status ?? "IDLE"}</span>
-          </div>
-          <div className="dh-node">
-            <strong>Bob (Guest Counsel)</strong>
-            <span className="muted" style={{ fontSize: "0.78rem" }}>Hannah Sterling · X.509 Signed</span>
-            <span className="mono" style={{ fontSize: "0.72rem" }}>Pub g^b mod p: {dh?.bob_pub_hex ?? "—"}</span>
-            <span className="mono" style={{ fontSize: "0.72rem" }}>Session Key: {dh?.bob_session_key ?? "—"}</span>
-          </div>
-        </div>
+        <DhPacketDiagram result={dh} mitm={mitm} />
 
         {dh && (
-          <div className={`kv-block`} style={{
+          <div className="kv-block" style={{
             borderColor: dh.status === "VERIFIED" ? "var(--ok-line)" : "var(--bad-line)",
             background: dh.status === "VERIFIED" ? "var(--ok-bg)" : "var(--bad-bg)",
           }}>
@@ -139,9 +108,7 @@ export function DhAndTicketsView({ onMutated }: { onMutated: () => void }) {
 
         <div className="table-wrap">
           <table>
-            <thead>
-              <tr><th>Ticket ID</th><th>Guest</th><th>Room</th><th>TTL</th><th>Downloads</th><th>Status</th><th>Action</th></tr>
-            </thead>
+            <thead><tr><th>Ticket ID</th><th>Guest</th><th>Room</th><th>TTL</th><th>Downloads</th><th>Status</th><th>Action</th></tr></thead>
             <tbody>
               {tickets.map((t) => (
                 <tr key={t.ticket_id}>
@@ -151,13 +118,7 @@ export function DhAndTicketsView({ onMutated }: { onMutated: () => void }) {
                   <td className="mono tabular">{formatTtl(t.ttl_remaining_sec)}</td>
                   <td className="mono tabular">{t.downloads_used} / {t.max_downloads}</td>
                   <td><span className={`pill ${t.status === "Active" ? "ok" : "bad"}`}>{t.status}</span></td>
-                  <td>
-                    {t.status === "Active" && (
-                      <button type="button" className="btn btn-danger btn-sm" onClick={() => handleRevoke(t.ticket_id)}>
-                        Revoke
-                      </button>
-                    )}
-                  </td>
+                  <td>{t.status === "Active" && <button type="button" className="btn btn-danger btn-sm" onClick={() => handleRevoke(t.ticket_id)}>Revoke</button>}</td>
                 </tr>
               ))}
             </tbody>
