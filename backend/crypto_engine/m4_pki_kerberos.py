@@ -40,6 +40,7 @@ class LocalPKI:
             .sign(self.ca_key, hashes.SHA256())
         )
         self.issued: dict[str, dict[str, Any]] = {}
+        self.revoked_serials: set[str] = set()
 
     def root_info(self) -> dict[str, Any]:
         fp = self.ca_cert.fingerprint(hashes.SHA256()).hex()
@@ -108,11 +109,22 @@ class LocalPKI:
         self.issued[serial_hex] = record
         return record
 
+    def revoke_certificate(self, serial_hex: str) -> dict[str, Any]:
+        rec = self.issued.get(serial_hex)
+        if not rec:
+            raise KeyError(serial_hex)
+        self.revoked_serials.add(serial_hex)
+        rec["status"] = "Revoked"
+        return {k: v for k, v in rec.items() if k not in ("priv_pem", "pub_pem", "cert_pem")}
+
     def verify_certificate(self, cert_pem: str | bytes) -> dict[str, Any]:
-        """Verify X.509 v3 signature against Root CA and check validity window."""
+        """Verify X.509 v3 signature against Root CA, CRL revocation list, and validity window."""
         raw = cert_pem.encode("ascii") if isinstance(cert_pem, str) else cert_pem
         try:
             cert = x509.load_pem_x509_certificate(raw)
+            serial_hex = f"{cert.serial_number:X}"
+            if serial_hex in self.revoked_serials:
+                return {"valid": False, "serial_hex": serial_hex, "reason": "Certificate revoked in active CRL (CERT_REVOKED)."}
             self.ca_cert.public_key().verify(
                 cert.signature,
                 cert.tbs_certificate_bytes,
@@ -124,9 +136,9 @@ class LocalPKI:
                 return {"valid": False, "reason": "Certificate outside validity window"}
             return {
                 "valid": True,
-                "serial_hex": f"{cert.serial_number:X}",
+                "serial_hex": serial_hex,
                 "issuer": "ENCLAVE Root CA G2",
-                "reason": "Signature and validity window verified against Root CA.",
+                "reason": "Signature, CRL status, and validity window verified against Root CA.",
             }
         except Exception as exc:
             return {"valid": False, "reason": f"Certificate verification failed: {exc}"}
