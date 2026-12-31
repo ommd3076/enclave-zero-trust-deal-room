@@ -20,6 +20,11 @@ export function DesMigrationView({ onMutated }: { onMutated: () => void }) {
     onMutated();
   }
 
+  async function upgradeAll() {
+    setItems(await api<DesMigrationItem[]>("/api/migration/upgrade-all", { method: "POST" }));
+    onMutated();
+  }
+
   const remaining = items.filter((i) => !i.migrated).length;
   const migrated = items.length - remaining;
 
@@ -46,13 +51,15 @@ export function DesMigrationView({ onMutated }: { onMutated: () => void }) {
       <section className="card">
         <div className="card-head">
           <h3>DES → AES-256 Migration Queue ({items.length})</h3>
-          <span className="muted" style={{ fontSize: "0.76rem" }}>Re-seals with fresh 256-bit DEK &amp; HMAC-SHA256</span>
+          {remaining > 0 && (
+            <button type="button" className="btn btn-dark btn-sm" onClick={upgradeAll}>
+              <ArrowUpRight size={13} /> Upgrade All Legacy DES
+            </button>
+          )}
         </div>
         <div className="table-wrap">
           <table>
-            <thead>
-              <tr><th>Document</th><th>Room</th><th>Cipher</th><th>Entropy</th><th>Avalanche</th><th>Status</th><th>Action</th></tr>
-            </thead>
+            <thead><tr><th>Document</th><th>Room</th><th>Cipher</th><th>Entropy</th><th>Avalanche</th><th>Status</th><th>Action</th></tr></thead>
             <tbody>
               {items.map((item) => (
                 <tr key={item.id}>
@@ -67,7 +74,7 @@ export function DesMigrationView({ onMutated }: { onMutated: () => void }) {
                       <span className="muted" style={{ fontSize: "0.78rem" }}>Completed</span>
                     ) : (
                       <button type="button" className="btn btn-dark btn-sm" onClick={() => upgrade(item.id)}>
-                        <ArrowUpRight size={13} aria-hidden="true" /> Upgrade to AES-256
+                        <ArrowUpRight size={13} /> Upgrade to AES-256
                       </button>
                     )}
                   </td>
