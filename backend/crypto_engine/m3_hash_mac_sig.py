@@ -111,11 +111,19 @@ def elgamal_sign(message: bytes, private_key: dict[str, int]) -> dict[str, str]:
 def elgamal_verify(message: bytes, signature: dict[str, str], public_key: dict[str, int]) -> dict[str, Any]:
     """Verify g^H(m) == y^r * r^s (mod p) and return explicit LHS/RHS mathematical proof."""
     try:
-        p = int(signature["p"], 16)
-        g = int(signature["g"], 16)
+        p = public_key["p"]
+        g = public_key["g"]
+        y = public_key["y"]
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in (p, g, y)):
+            return {"valid": False, "lhs_hex": "invalid", "rhs_hex": "invalid", "reason": "invalid public key parameters"}
+        if p < 5 or not (1 < g < p - 1) or not (1 < y < p - 1):
+            return {"valid": False, "lhs_hex": "invalid", "rhs_hex": "invalid", "reason": "public key parameters out of bounds"}
+        if "p" in signature and int(signature["p"], 16) != p:
+            return {"valid": False, "lhs_hex": "invalid", "rhs_hex": "invalid", "reason": "signature modulus mismatch"}
+        if "g" in signature and int(signature["g"], 16) != g:
+            return {"valid": False, "lhs_hex": "invalid", "rhs_hex": "invalid", "reason": "signature generator mismatch"}
         r = int(signature["r"], 16)
         s = int(signature["s"], 16)
-        y = public_key["y"]
         if not (0 < r < p and 0 < s < p - 1):
             return {"valid": False, "lhs_hex": "invalid", "rhs_hex": "invalid", "reason": "r/s out of bounds"}
         h = int.from_bytes(hashlib.sha256(message).digest(), "big") % (p - 1)
